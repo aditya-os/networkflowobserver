@@ -7,9 +7,12 @@ architecture and milestones.
 
 ## Build and test
 
-- `make` builds `build/flow_tuple.bpf.o` using the running kernel's BTF.
+- `make` builds `build/flow_tuple.bpf.o` and `build/networkflowobserver` using
+  the running kernel's BTF, clang, and Go. The Go reader uses
+  `github.com/cilium/ebpf` and its ringbuf package.
 - `make help` lists the available Make targets.
-- `make check` builds the BPF object and checks the test shell scripts' syntax.
+- `make check` builds both programs, runs Go unit tests, and checks the test
+  shell scripts' syntax.
 - CI runs `make check` on pushes and pull requests.
 - The manual TC namespace test is documented in
   `docs/testing/tc-flow-tuple.md`.
@@ -18,9 +21,11 @@ architecture and milestones.
   and run `cleanup.sh` afterward. These scripts need root privileges and
   create named network namespaces.
 
-The current BPF prototype handles untagged Ethernet IPv4 TCP packets and
-prints directional tuples with `bpf_printk`. It does not yet maintain flows,
-handle IPv6, or send events to a userspace consumer. Keep documentation and
+The current BPF prototype emits metadata for untagged Ethernet IPv4 TCP
+packets through a ring buffer. It records fragment metadata and marks ports
+and TCP flags unavailable on later fragments. The Go reader attaches TCX
+ingress and egress, decodes the event ABI, and prints events. It does not yet
+maintain flows, handle IPv6, or send packet payloads. Keep documentation and
 test expectations aligned with the implemented behavior.
 
 ## Functional changes and review
