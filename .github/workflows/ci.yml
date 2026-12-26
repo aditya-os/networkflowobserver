@@ -14,7 +14,7 @@ jobs:
       - name: Install eBPF build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang bpftool libbpf-dev
+          sudo apt-get install --yes clang bpftool golang-go
 
       - name: Build and check scripts
-        run: make check
+        run: make clean check

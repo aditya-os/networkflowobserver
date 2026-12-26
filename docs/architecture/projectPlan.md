@@ -154,7 +154,7 @@ The initial development environment consists of:
 - GCC 13.3.0.
 - Clang 18.1.3.
 - LLVM 18.1.3.
-- libbpf and libelf.
+- Go module access for `github.com/cilium/ebpf`.
 - bpftool 7.4.0.
 - Kernel BTF support.
 
@@ -190,11 +190,15 @@ The eBPF program will initially extract:
 - Destination port.
 - IP protocol.
 - TCP flags.
-- Packet length.
+- IPv4 total length and captured frame length.
 - Observation direction.
 - Timestamp.
+- Interface index.
+- IPv4 fragment ID, byte offset, and more-fragments bit.
 
-The exact event structure will be defined during implementation.
+The fixed-width event ABI is versioned and uses big-endian multi-byte fields.
+Ports and TCP flags have validity bits because later IPv4 fragments do not
+contain a TCP header. Packet payload is not exported.
 
 ## 4.2 Initial network test topology
 
@@ -231,7 +235,12 @@ Attaching at one interface avoids observing the same packet twice through both e
 
 ## 4.3 Packet event transport
 
-The eBPF program will communicate with Go through a BPF ring buffer.
+The eBPF program communicates with Go through a BPF ring buffer. The initial
+reader is `cmd/networkflowobserver`; it loads the BPF object, attaches the
+ingress and egress programs with TCX, and prints decoded events. It is a packet
+event reader, not yet a flow table or connection-state processor. It uses the
+native Go `github.com/cilium/ebpf` library to load and attach programs and its
+`ringbuf` package to consume events, without cgo or system libbpf dependencies.
 
 The event format must be:
 
@@ -245,6 +254,11 @@ Do not place Go strings or pointers in eBPF event structures.
 
 The C and Go representations must remain compatible.
 
+For version 1, the record includes a monotonic timestamp, interface index,
+frame and IPv4 lengths, IPv4 addresses, fragment ID and offset, ports, TCP
+flags, direction, and field-validity flags. BPF ring-buffer reservation
+failures increment a counter that the reader reports when it exits.
+
 ## 4.4 Flow identification
 
 A TCP flow is initially identified using the five-tuple:
@@ -256,6 +270,13 @@ Source Port
 Destination Port
 Protocol
 ```
+
+Later fragments do not contain TCP ports. The BPF event carries the IPv4
+source/destination, protocol, ID, offset, direction, and interface so the Go
+flow processor can correlate fragments with the first fragment. The reader
+currently reports fragment metadata but does not yet do that correlation or
+maintain flow entries. Unresolved/out-of-order fragment handling belongs in
+the future Go flow processor.
 
 The observation context must also be considered as the design evolves.
 
@@ -455,18 +476,18 @@ Do not assume these decisions are finalized.
 
 # 9. Current Project Status
 
-**Status: Initial TC packet observer and namespace test setup are implemented; the Go application has not started.**
+**Status: Initial TC packet event producer and Go ring-buffer reader are implemented; the Go flow processor has not started.**
 
-The current eBPF prototype is in `src/flow_tuple.bpf.c`. It attaches at TC
-ingress and egress, parses untagged Ethernet IPv4 TCP packets, and prints the
-directional five-tuple with `bpf_printk`. It does not yet export ring-buffer
-events or track flows. The build is driven by the root `Makefile`.
+The eBPF prototype in `src/flow_tuple.bpf.c` emits versioned ring-buffer
+metadata for untagged Ethernet IPv4 TCP packets, including IPv4 fragments.
+`cmd/networkflowobserver` attaches both TCX directions and prints decoded
+events. The build is driven by the root `Makefile`.
 
 The namespace lab and reusable scripts are under `testing/tc-ipv4-tcp-flow/`;
 the manual test steps are in `docs/testing/tc-flow-tuple.md`.
 
-The next objective is to define and emit a fixed-width packet event to
-userspace, then consume it from the planned Go application.
+The next objective is to add userspace fragment correlation and maintain the
+five-tuple flow table with directional statistics and approximate TCP state.
 
 The initial objective remains to observe TCP packets between two Linux
 namespaces and display flows through a local Go application without requiring

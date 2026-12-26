@@ -1,40 +1,31 @@
-# Testing the TC TCP flow tuple observer
+# Testing the TC packet event reader
 
-This guide builds and attaches the TC eBPF program to a veth interface between
-two Linux network namespaces. It checks that the ingress and egress programs
-print the directional IPv4 TCP five-tuple.
+This test sends TCP traffic between two Linux network namespaces. The Go
+reader loads the eBPF object, attaches its programs to TCX ingress and egress,
+and prints decoded metadata events from the BPF ring buffer.
 
 ## Requirements
 
-- Linux with eBPF support and kernel BTF available at `/sys/kernel/btf/vmlinux`.
-- `clang`, `bpftool`, `iproute2` (`ip` and `tc`), and netcat installed.
-- `sudo` access for creating namespaces and attaching eBPF programs.
-
-The commands below assume Ubuntu's OpenBSD netcat, where `nc -l 8080` starts a
-listener.
+- Linux kernel 6.6 or newer with BTF and TCX support.
+- `clang`, `bpftool`, and Go. Go module access is needed to download
+  `github.com/cilium/ebpf` and its dependencies on the first build.
+- `iproute2` and OpenBSD netcat (`nc`).
+- Root privileges for loading and attaching eBPF programs.
 
 ## Build
 
-From the project root:
+From the project root, as your normal user:
 
 ```bash
 make
 ```
 
-This creates `build/flow_tuple.bpf.o`. The Makefile also generates
-`build/vmlinux.h` from the running kernel's BTF if it does not already exist.
+This creates `build/flow_tuple.bpf.o` and `build/networkflowobserver`.
 
 ## Create the test network
 
-The test uses these names and addresses:
-
-| Namespace | Interface | Address |
-| --- | --- | --- |
-| `netobs-client` | `veth-client` | `10.0.1.2/24` |
-| `netobs-server` | `veth-server` | `10.0.1.3/24` |
-
-Check that these namespace names are not already in use, then create the veth
-pair and configure both ends:
+Check that the namespace names are not already in use, then create the
+client/server namespaces and their veth pair:
 
 ```bash
 sudo ip netns add netobs-client
@@ -51,69 +42,86 @@ sudo ip -n netobs-client link set veth-client up
 sudo ip -n netobs-server link set veth-server up
 ```
 
-## Attach the TC programs
+Or run `sudo testing/tc-ipv4-tcp-flow/setup.sh` to create this topology.
 
-Run these commands from the project root so `$PWD` points to the repository:
+## Start the reader and generate traffic
 
-```bash
-sudo ip netns exec netobs-server tc qdisc add dev veth-server clsact
-sudo ip netns exec netobs-server tc filter add dev veth-server ingress bpf da \
-  obj "$PWD/build/flow_tuple.bpf.o" sec tc/ingress
-sudo ip netns exec netobs-server tc filter add dev veth-server egress bpf da \
-  obj "$PWD/build/flow_tuple.bpf.o" sec tc/egress
-```
-
-Confirm both filters are attached:
+In terminal 1, start the reader inside the server namespace. It attaches both
+TCX directions to `veth-server` and prints each event:
 
 ```bash
-sudo ip netns exec netobs-server tc filter show dev veth-server ingress
-sudo ip netns exec netobs-server tc filter show dev veth-server egress
+sudo ip netns exec netobs-server \
+  "$PWD/build/networkflowobserver" -iface veth-server \
+  -object "$PWD/build/flow_tuple.bpf.o"
 ```
 
-## Generate and observe TCP traffic
-
-In one terminal, read the kernel trace pipe:
-
-```bash
-sudo cat /sys/kernel/tracing/trace_pipe
-```
-
-In a second terminal, start a TCP listener:
+In terminal 2, start a listener:
 
 ```bash
 sudo ip netns exec netobs-server nc -l 8080
 ```
 
-In a third terminal, connect from the client and send one line:
+In terminal 3, connect from the client and send a line:
 
 ```bash
 printf 'hello\n' | sudo ip netns exec netobs-client nc -w 1 10.0.1.3 8080
 ```
 
-The trace pipe should show packet tuples in both directions, with lines similar
-to these (the client source port varies):
+The reader should print lines similar to:
 
 ```text
-dir=0 TCP 10.0.1.2:49152 -> 10.0.1.3:8080
-dir=1 TCP 10.0.1.3:8080 -> 10.0.1.2:49152
+time_ns=... dir=ingress ifindex=... proto=TCP src=10.0.1.2:49152 dst=10.0.1.3:8080 ip_len=... frame_len=... tcp_flags=[SYN]
+time_ns=... dir=egress ifindex=... proto=TCP src=10.0.1.3:8080 dst=10.0.1.2:49152 ip_len=... frame_len=... tcp_flags=[SYN ACK]
 ```
 
-`dir=0` means the packet entered `veth-server`; `dir=1` means it left
-`veth-server`. The program observes the handshake and data packets as separate
-packet events. Stop the trace reader with Ctrl-C when finished.
+The client source port varies. Press Ctrl-C in terminal 1 to stop the reader;
+it detaches its TCX links and prints the ring-buffer drop count.
 
-## Current scope
+To check fragmentation, install Scapy if needed (`sudo apt install
+python3-scapy`), leave the reader running, and send fragmented IPv4/TCP from
+the client namespace:
 
-The current BPF program prints tuples using `bpf_printk`; it does not keep a
-flow table or send events to a userspace application. It currently parses
-untagged Ethernet IPv4 TCP packets. IPv6, VLAN-tagged traffic, and non-TCP
-packets are not reported.
+```bash
+sudo ip netns exec netobs-client python3 - <<'PY'
+from scapy.all import IP, TCP, Raw, fragment, send
+
+packet = IP(src="10.0.1.2", dst="10.0.1.3", id=0x4242) / \
+         TCP(sport=49153, dport=8080, flags="S") / Raw(b"x" * 40)
+for part in fragment(packet, fragsize=24):
+    send(part, verbose=False)
+PY
+```
+
+The first fragment should include ports and `tcp_flags=[SYN]` with offset 0.
+Later fragments should show the same fragment ID, nonzero byte offsets, and
+`src=10.0.1.2:?`, `dst=10.0.1.3:?`, and `tcp_flags=unavailable`.
+
+## Scripted test
+
+After building, run:
+
+```bash
+sudo testing/tc-ipv4-tcp-flow/setup.sh
+sudo testing/tc-ipv4-tcp-flow/run.sh
+sudo testing/tc-ipv4-tcp-flow/cleanup.sh
+```
+
+## Fragment event behavior
+
+Every IPv4 TCP fragment generates a metadata event. The first fragment can
+include ports and TCP flags when those bytes are present. Later fragments
+include the IPv4 fragment ID and byte offset, with ports and flags marked
+unavailable. The eBPF program does not reassemble fragments; userspace can
+correlate them by interface, direction, addresses, protocol, and fragment ID.
+
+This first version does not parse VLAN-tagged frames or IPv6. Event byte
+payloads are not copied to userspace.
 
 ## Cleanup
 
-Delete the test namespaces to remove the veth pair and attached TC programs:
+Remove the test namespaces, their veth interfaces, and any remaining
+attachments with:
 
 ```bash
-sudo ip netns del netobs-client
-sudo ip netns del netobs-server
+sudo testing/tc-ipv4-tcp-flow/cleanup.sh
 ```
